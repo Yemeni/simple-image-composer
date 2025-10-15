@@ -1,20 +1,76 @@
 {% load static %}
 
-<div class="w-panel asset-composer" data-controller="asset-composer" data-asset-composer>
+<div
+  class="w-panel asset-composer"
+  data-controller="asset-composer"
+  data-asset-composer
+  data-asset-composer-prefix="{{ script_prefix }}"
+  data-asset-composer-image-field-name="{{ image_field_name }}"
+>
   <div class="asset-composer__header">
-    <label class="w-field__label">Asset composer preview</label>
-    <p class="asset-composer__help">Upload an image to see it rendered behind the Fabric.js canvas.</p>
+    <h3 class="asset-composer__title">Asset composer</h3>
+    <p class="asset-composer__help">Select an image and adjust the highlighted rectangle to define the composition.</p>
   </div>
 
-  <div class="asset-composer__controls">
-    <input type="file" accept="image/*" class="asset-composer__file" aria-label="Upload image for composer">
-    <span class="asset-composer__filename" data-asset-composer-target="filename">No file chosen</span>
+  <div class="asset-composer__field-group">
+    <div class="w-field w-field--image">
+      {{ image_field.label_tag }}
+      {{ image_field }}
+      {% if image_field.help_text %}
+        <p class="asset-composer__help">{{ image_field.help_text }}</p>
+      {% endif %}
+      {% if image_field.errors %}
+        <div class="asset-composer__errors">{{ image_field.errors }}</div>
+      {% endif %}
+    </div>
   </div>
 
-  <div class="asset-composer__canvas-wrapper">
-    <canvas class="asset-composer__canvas" width="640" height="360" aria-label="Image composer canvas"></canvas>
+  <div class="asset-composer__hidden-inputs">
+    {% for name, field in rect_fields.items %}
+      <input
+        type="hidden"
+        name="{{ field.html_name }}"
+        id="{{ field.id_for_label }}"
+        value="{{ field.value|default_if_none:'' }}"
+        data-asset-composer-target="{{ name }}Input"
+      >
+    {% endfor %}
+  </div>
+
+  {% if rect_field_errors %}
+    <div class="asset-composer__errors">
+      {% for name, errors in rect_field_errors %}
+        {{ errors }}
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  <div class="asset-composer__canvas-wrapper" data-asset-composer-target="canvasWrapper">
+    <canvas
+      class="asset-composer__canvas"
+      width="640"
+      height="360"
+      aria-label="Image composer canvas"
+      data-asset-composer-target="canvas"
+    ></canvas>
+  </div>
+
+  <div class="asset-composer__actions">
+    <button type="button" class="button button-secondary" data-asset-composer-target="saveButton">
+      Save composition
+    </button>
+    <span class="asset-composer__status" data-asset-composer-target="status" aria-live="polite"></span>
   </div>
 </div>
+
+{% with image_script_id=script_prefix|add:'-initial-image' rect_script_id=script_prefix|add:'-initial-rect' %}
+  {% if initial_image %}
+    {{ initial_image|json_script:image_script_id }}
+  {% endif %}
+  {% if initial_rect %}
+    {{ initial_rect|json_script:rect_script_id }}
+  {% endif %}
+{% endwith %}
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/fabric.js/5.3.0/fabric.min.js" crossorigin="anonymous"></script>
 <script>
@@ -45,88 +101,370 @@
     }, 50);
   }
 
-  function loadImageToCanvas(canvas, dataUrl, element) {
-    window.fabric.Image.fromURL(
-      dataUrl,
-      function(image) {
-        const scale = Math.min(1, MAX_WIDTH / image.width);
-        const width = Math.max(1, Math.round(image.width * scale));
-        const height = Math.max(1, Math.round(image.height * scale));
-
-        image.set({ selectable: false, evented: false });
-        if (scale !== 1) {
-          image.scale(scale);
-        }
-
-        canvas.setWidth(width);
-        canvas.setHeight(height);
-        canvas.setBackgroundImage(image, canvas.renderAll.bind(canvas), {
-          originX: "left",
-          originY: "top"
-        });
-
-        element.querySelector(".asset-composer__canvas-wrapper").style.setProperty("--asset-composer-width", width + "px");
-        canvas.requestRenderAll();
-      },
-      { crossOrigin: "anonymous" }
-    );
+  function parseJsonScript(element, key) {
+    const prefix = element.dataset.assetComposerPrefix;
+    if (!prefix) {
+      return null;
+    }
+    const script = document.getElementById(`${prefix}-initial-${key}`);
+    if (!script) {
+      return null;
+    }
+    try {
+      return JSON.parse(script.textContent);
+    } catch (error) {
+      console.warn("Asset composer: unable to parse", key, error);
+      return null;
+    }
   }
 
-  function initialiseComposer(element) {
-    if (element.dataset.assetComposerInitialised === "true") {
-      return;
+  function fetchImageData(imageId) {
+    if (!imageId) {
+      return Promise.resolve(null);
     }
-    element.dataset.assetComposerInitialised = "true";
+    const apiConfig = window.wagtailConfig && window.wagtailConfig.ADMIN_API;
+    if (!apiConfig || !apiConfig.BASE_URL) {
+      return Promise.resolve(null);
+    }
 
-    whenFabricAvailable(function() {
-      const canvasEl = element.querySelector(".asset-composer__canvas");
-      if (!canvasEl) {
+    const url = `${apiConfig.BASE_URL}images/${imageId}/`;
+    return fetch(url, { credentials: "include" })
+      .then(function(response) {
+        if (!response.ok) {
+          throw new Error(`Request failed with status ${response.status}`);
+        }
+        return response.json();
+      })
+      .then(function(data) {
+        const fileUrl = (data.file && data.file.url) || (data.meta && data.meta.download_url) || null;
+        if (!fileUrl) {
+          return null;
+        }
+        return {
+          id: data.id,
+          url: fileUrl,
+          width: data.width,
+          height: data.height,
+        };
+      })
+      .catch(function(error) {
+        console.warn("Asset composer: unable to fetch image", error);
+        return null;
+      });
+  }
+
+  function loadImageToCanvas(canvas, imageData, wrapper) {
+    return new Promise(function(resolve) {
+      window.fabric.Image.fromURL(
+        imageData.url,
+        function(image) {
+          const naturalWidth = imageData.width || image.width;
+          const naturalHeight = imageData.height || image.height;
+          const scale = Math.min(1, MAX_WIDTH / naturalWidth);
+          const width = Math.max(1, Math.round(naturalWidth * scale));
+          const height = Math.max(1, Math.round(naturalHeight * scale));
+
+          image.set({ selectable: false, evented: false });
+          if (scale !== 1) {
+            image.scale(scale);
+          }
+
+          canvas.setWidth(width);
+          canvas.setHeight(height);
+          canvas.setBackgroundImage(image, canvas.renderAll.bind(canvas), {
+            originX: "left",
+            originY: "top",
+          });
+
+          if (wrapper) {
+            wrapper.style.setProperty("--asset-composer-width", `${width}px`);
+          }
+
+          canvas.requestRenderAll();
+          resolve({ width, height });
+        },
+        { crossOrigin: "anonymous" }
+      );
+    });
+  }
+
+  function clamp(value, min, max) {
+    return Math.min(Math.max(value, min), max);
+  }
+
+  function clampRectToCanvas(rect, canvas) {
+    const maxLeft = canvas.getWidth() - rect.getScaledWidth();
+    const maxTop = canvas.getHeight() - rect.getScaledHeight();
+    rect.set({
+      left: clamp(rect.left, 0, Math.max(0, maxLeft)),
+      top: clamp(rect.top, 0, Math.max(0, maxTop)),
+    });
+    rect.setCoords();
+  }
+
+  function extractRectData(rect) {
+    return {
+      left: Math.round(rect.left),
+      top: Math.round(rect.top),
+      width: Math.round(rect.getScaledWidth()),
+      height: Math.round(rect.getScaledHeight()),
+    };
+  }
+
+  function applyRectData(rect, rectData) {
+    rect.set({
+      left: rectData.left,
+      top: rectData.top,
+      scaleX: 1,
+      scaleY: 1,
+      width: rectData.width,
+      height: rectData.height,
+    });
+    rect.setCoords();
+  }
+
+  class AssetComposerController {
+    constructor(element) {
+      this.element = element;
+      this.canvas = null;
+      this.rectangle = null;
+      this.canvasWrapper = element.querySelector('[data-asset-composer-target="canvasWrapper"]');
+      this.canvasElement = element.querySelector('[data-asset-composer-target="canvas"]');
+      this.saveButton = element.querySelector('[data-asset-composer-target="saveButton"]');
+      this.statusTarget = element.querySelector('[data-asset-composer-target="status"]');
+      this.inputs = {
+        left: element.querySelector('[data-asset-composer-target="leftInput"]'),
+        top: element.querySelector('[data-asset-composer-target="topInput"]'),
+        width: element.querySelector('[data-asset-composer-target="widthInput"]'),
+        height: element.querySelector('[data-asset-composer-target="heightInput"]'),
+      };
+      this.imageFieldName = element.dataset.assetComposerImageFieldName;
+      this.imageInput = this.imageFieldName
+        ? element.querySelector(`input[name="${this.imageFieldName}"]`)
+        : null;
+      this.initialImageData = parseJsonScript(element, "image");
+      this.initialRectData = parseJsonScript(element, "rect");
+      this.currentImageId = this.imageInput && this.imageInput.value ? this.imageInput.value : null;
+    }
+
+    init() {
+      if (!this.canvasElement) {
+        return;
+      }
+      if (this.element.dataset.assetComposerInitialised === "true") {
+        return;
+      }
+      this.element.dataset.assetComposerInitialised = "true";
+
+      whenFabricAvailable(() => {
+        this.canvas = new window.fabric.Canvas(this.canvasElement, {
+          selection: false,
+          preserveObjectStacking: true,
+        });
+        this.canvas.on("object:moving", () => this.handleObjectChange());
+        this.canvas.on("object:scaling", () => this.handleObjectChange());
+        this.canvas.on("object:modified", () => this.handleObjectChange());
+
+        this.resetCanvas();
+        this.registerEvents();
+        this.loadInitialState();
+      });
+    }
+
+    registerEvents() {
+      if (this.saveButton) {
+        this.saveButton.addEventListener("click", (event) => {
+          event.preventDefault();
+          this.saveComposition();
+        });
+      }
+
+      if (this.imageInput) {
+        this.imageInput.addEventListener("change", () => {
+          this.onImageSelectionChange();
+        });
+      }
+    }
+
+    loadInitialState() {
+      if (this.initialImageData) {
+        this.loadImage(this.initialImageData).then(() => {
+          this.ensureRectangle();
+        });
+      } else if (this.currentImageId) {
+        this.onImageSelectionChange();
+      } else {
+        this.ensureRectangle();
+      }
+    }
+
+    resetCanvas() {
+      if (!this.canvas) {
+        return;
+      }
+      this.canvas.setWidth(INITIAL_WIDTH);
+      this.canvas.setHeight(INITIAL_HEIGHT);
+      this.canvas.setBackgroundImage(null, this.canvas.renderAll.bind(this.canvas));
+      if (this.canvasWrapper) {
+        this.canvasWrapper.style.setProperty("--asset-composer-width", `${INITIAL_WIDTH}px`);
+      }
+      this.canvas.renderAll();
+    }
+
+    onImageSelectionChange() {
+      const imageId = this.imageInput && this.imageInput.value ? this.imageInput.value : null;
+      if (!imageId) {
+        this.currentImageId = null;
+        this.resetCanvas();
+        this.ensureRectangle();
+        this.updateStatus("No image selected.");
         return;
       }
 
-      const fabricCanvas = new window.fabric.Canvas(canvasEl, {
-        selection: false,
-        preserveObjectStacking: true
-      });
-      element._assetComposerCanvas = fabricCanvas;
-
-      const wrapper = element.querySelector(".asset-composer__canvas-wrapper");
-      wrapper.style.setProperty("--asset-composer-width", INITIAL_WIDTH + "px");
-
-      const fileInput = element.querySelector(".asset-composer__file");
-      const filename = element.querySelector(".asset-composer__filename");
-
-      function resetCanvas() {
-        fabricCanvas.setWidth(INITIAL_WIDTH);
-        fabricCanvas.setHeight(INITIAL_HEIGHT);
-        fabricCanvas.setBackgroundImage(null, fabricCanvas.renderAll.bind(fabricCanvas));
-        wrapper.style.setProperty("--asset-composer-width", INITIAL_WIDTH + "px");
-        fabricCanvas.requestRenderAll();
+      if (imageId === this.currentImageId && this.canvas && this.canvas.backgroundImage) {
+        return;
       }
 
-      resetCanvas();
-
-      fileInput.addEventListener("change", function(event) {
-        const file = event.target.files && event.target.files[0];
-        if (!file) {
-          filename.textContent = "No file chosen";
-          resetCanvas();
+      this.updateStatus("Loading image preview…");
+      fetchImageData(imageId).then((imageData) => {
+        if (!imageData) {
+          this.updateStatus("Unable to load the selected image.", true);
           return;
         }
-
-        filename.textContent = file.name;
-
-        const reader = new FileReader();
-        reader.addEventListener("load", function(loadEvent) {
-          const dataUrl = loadEvent.target && loadEvent.target.result;
-          if (!dataUrl) {
-            return;
-          }
-          loadImageToCanvas(fabricCanvas, dataUrl, element);
+        this.currentImageId = imageId;
+        this.loadImage(imageData).then(() => {
+          this.ensureRectangle();
+          this.updateStatus("Image preview updated.");
         });
-        reader.readAsDataURL(file);
       });
-    });
+    }
+
+    loadImage(imageData) {
+      if (!this.canvas) {
+        return Promise.resolve();
+      }
+      return loadImageToCanvas(this.canvas, imageData, this.canvasWrapper).then(() => {
+        this.initialImageData = imageData;
+      });
+    }
+
+    ensureRectangle() {
+      if (!this.canvas) {
+        return;
+      }
+
+      const inputValues = this.readInputs();
+      const rectData = inputValues || this.initialRectData;
+      const canvasWidth = this.canvas.getWidth();
+      const canvasHeight = this.canvas.getHeight();
+      const defaultRect = {
+        left: Math.round(canvasWidth * 0.1),
+        top: Math.round(canvasHeight * 0.1),
+        width: Math.round(canvasWidth * 0.4),
+        height: Math.round(canvasHeight * 0.4),
+      };
+      const dataToApply = Object.assign({}, defaultRect, rectData || {});
+
+      if (this.rectangle) {
+        applyRectData(this.rectangle, dataToApply);
+      } else {
+        this.rectangle = new window.fabric.Rect({
+          left: dataToApply.left,
+          top: dataToApply.top,
+          width: dataToApply.width,
+          height: dataToApply.height,
+          fill: "rgba(13, 110, 253, 0.2)",
+          stroke: "#0d6efd",
+          strokeWidth: 2,
+          lockRotation: true,
+          hasRotatingPoint: false,
+        });
+        this.rectangle.setControlsVisibility({ mtr: false });
+        this.canvas.add(this.rectangle);
+        this.canvas.setActiveObject(this.rectangle);
+      }
+
+      clampRectToCanvas(this.rectangle, this.canvas);
+      this.canvas.renderAll();
+    }
+
+    handleObjectChange() {
+      if (!this.canvas || !this.rectangle) {
+        return;
+      }
+      clampRectToCanvas(this.rectangle, this.canvas);
+    }
+
+    saveComposition() {
+      if (!this.rectangle) {
+        this.updateStatus("Draw a rectangle before saving.", true);
+        return;
+      }
+
+      const rectData = extractRectData(this.rectangle);
+      Object.keys(this.inputs).forEach((key) => {
+        if (this.inputs[key]) {
+          this.inputs[key].value = rectData[key];
+        }
+      });
+
+      if (!this.imageInput || !this.imageInput.value) {
+        this.updateStatus("Select an image to complete the composition.", true);
+        return;
+      }
+
+      this.updateStatus("Composition saved. Remember to save the page to persist changes.");
+    }
+
+    readInputs() {
+      const values = {};
+      let hasValue = false;
+      Object.keys(this.inputs).forEach((key) => {
+        const input = this.inputs[key];
+        if (!input) {
+          return;
+        }
+        const numeric = parseInt(input.value, 10);
+        if (!Number.isNaN(numeric)) {
+          values[key] = numeric;
+          hasValue = true;
+        }
+      });
+      return hasValue ? values : null;
+    }
+
+    updateStatus(message, isError) {
+      if (!this.statusTarget) {
+        return;
+      }
+      this.statusTarget.textContent = message || "";
+      this.statusTarget.classList.toggle("asset-composer__status--error", Boolean(isError));
+    }
+
+    dispose() {
+      if (this.canvas) {
+        this.canvas.dispose();
+        this.canvas = null;
+      }
+      this.element.dataset.assetComposerInitialised = "false";
+    }
+  }
+
+  function initialiseComposer(element) {
+    if (!element) {
+      return;
+    }
+    const controller = new AssetComposerController(element);
+    controller.init();
+    element._assetComposerController = controller;
+  }
+
+  function disposeComposer(element) {
+    const controller = element && element._assetComposerController;
+    if (controller) {
+      controller.dispose();
+      delete element._assetComposerController;
+    }
   }
 
   function connectStimulus() {
@@ -134,22 +472,18 @@
       return;
     }
 
-    const controller = class extends window.StimulusModule.Controller {
+    const controllerClass = class extends window.StimulusModule.Controller {
       connect() {
         initialiseComposer(this.element);
       }
 
       disconnect() {
-        if (this.element && this.element._assetComposerCanvas) {
-          this.element._assetComposerCanvas.dispose();
-          delete this.element._assetComposerCanvas;
-          this.element.dataset.assetComposerInitialised = "false";
-        }
+        disposeComposer(this.element);
       }
     };
 
     if (!window.StimulusModule.assetComposerRegistered) {
-      window.StimulusModule.application.register("asset-composer", controller);
+      window.StimulusModule.application.register("asset-composer", controllerClass);
       window.StimulusModule.assetComposerRegistered = true;
     }
   }
@@ -168,21 +502,27 @@
     gap: 1rem;
   }
 
+  .asset-composer__title {
+    margin: 0;
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: var(--w-color-text, #111);
+  }
+
+  .asset-composer__field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
   .asset-composer__help {
     margin: 0.25rem 0 0;
     color: var(--w-color-text-subtle, #555);
     font-size: 0.9rem;
   }
 
-  .asset-composer__controls {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-  }
-
-  .asset-composer__filename {
-    color: var(--w-color-text-subtle, #666);
-    font-size: 0.9rem;
+  .asset-composer__hidden-inputs {
+    display: none;
   }
 
   .asset-composer__canvas-wrapper {
@@ -200,5 +540,25 @@
     width: 100%;
     height: auto;
     background: #fff;
+  }
+
+  .asset-composer__actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .asset-composer__status {
+    font-size: 0.9rem;
+    color: var(--w-color-text-subtle, #555);
+  }
+
+  .asset-composer__status--error {
+    color: var(--w-color-error, #c62828);
+  }
+
+  .asset-composer__errors {
+    color: var(--w-color-error, #c62828);
+    font-size: 0.9rem;
   }
 </style>
